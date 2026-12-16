@@ -29,7 +29,7 @@ $ curl -s https://dinofacts.fyi/ankylosaurus
 
 `curl`, `wget`, `httpie` and `fetch` user agents get the terminal card automatically.
 Use the “Link to this fact” link in the browser or the JSON `permalink` field to share a specific fact.
-If that fact has since been replaced in the cache, the link falls back to another fact about the same dinosaur.
+If that fact has since been replaced, the link falls back to another fact about the same dinosaur.
 
 ## Run
 
@@ -79,6 +79,7 @@ If adapting Compose to run without Ollama, also remove `depends_on`, the `ollama
 |---|---|---|
 | `BIND_ADDR` | `0.0.0.0:8080` | Listen address |
 | `WIKI_USER_AGENT` | `dino-trivia/1.0 (https://dinofacts.fyi; hello@radomski.dev) reqwest/0.12` | Sent to Wikipedia; Wikimedia expects a real contact |
+| `DB_PATH` | `:memory:` (`/data/facts.db` in the Docker image) | SQLite file that keeps harvested facts across restarts; `:memory:` keeps nothing |
 | `OLLAMA_URL` | unset | Enables LLM fact extraction, e.g. `http://ollama:11434` |
 | `OLLAMA_MODEL` | `qwen2.5:3b-instruct` | Model the worker asks for |
 | `CLIENT_IP_HEADER` | unset | Header carrying the real client IP behind a proxy (e.g. `CF-Connecting-IP`); unset keys the rate limit on the connecting address |
@@ -86,13 +87,14 @@ If adapting Compose to run without Ollama, also remove `depends_on`, the `ollama
 
 ## How it works
 
-- **Reservoir.** `GET /` reads a random fact from an in-memory pool (capped at 5,000 facts), so requests never wait on the network. Re-harvesting a dinosaur replaces its facts, and when the pool is full random old facts are evicted so it keeps rotating.
-- **Harvester.** A background task reads the ~1,400 genera in Wikipedia's "Dinosaur genera" category, harvests a built-in set of well-known ones first and the rest in random order (one new article per 45 s, so the full list takes about 17 hours), and fills the pool and a per-dinosaur cache. Cache entries expire after 7 days and are refetched on the next pass. `GET /{dino}` harvests on demand; concurrent misses for one name share a single fetch.
+- **Reservoir.** `GET /` reads a random fact from an in-memory pool (capped at 20,000 facts, enough for every genus), so requests never wait on the network. Re-harvesting a dinosaur replaces its facts, and when the pool is full random old facts are evicted so it keeps rotating.
+- **Harvester.** A background task reads the ~1,400 genera in Wikipedia's "Dinosaur genera" category, harvests a built-in set of well-known ones first and the rest in random order (one new article per 45 s, so the full list takes about 17 hours), and fills the pool and a per-dinosaur cache. Each article is fetched once. `GET /{dino}` harvests on demand; concurrent misses for one name share a single fetch.
+- **Storage** (`src/db.rs`). Every harvested dinosaur is saved to SQLite and loaded back at startup, so a restart needs no Wikipedia calls or LLM work. Delete the database file to harvest everything again, for example after changing the ranking.
 - **Wikipedia etiquette.** Custom User-Agent, at most 2 concurrent requests and a 350 ms pause between calls.
 - **Ranking** (`src/extract.rs`). Sentences are scored on trivia vocabulary, measurements, superlatives and whether they name the dinosaur. Scholarly hedging, specimen codes, citations and context-dependent openers are rejected, and the best 8 per dinosaur are kept.
-- **LLM upgrade** (`src/llm.rs`, optional). After the heuristic facts are cached, one worker asks the model for 3-5 facts per article and swaps them in. A fact is kept only if every number and about 85% of its longer words appear in the source article, so invented trivia is dropped. If the sidecar is down or returns too little, the heuristic facts stay.
+- **LLM upgrade** (`src/llm.rs`, optional). After the heuristic facts are cached, one worker asks the model for 3-5 facts per article and swaps them in. A fact is kept only if every number and about 85% of its longer words appear in the source article, so invented trivia is dropped. If it returns too little, the heuristic facts stay. Each dinosaur goes through the model once; the backlog is stored in the database, so it survives restarts and waits while the sidecar is down.
 - **Telemetry** (`src/stats.rs`). A fixed ring of 1,440 one-minute atomic slots covers 24 hours with no allocation and no disk writes.
-- **Limits.** Per-IP rate limit with a burst of 40, then 3 requests/s (one every 333 ms); over-limit requests get an immediate `429` with `Retry-After`. No database, no external state.
+- **Limits.** Per-IP rate limit with a burst of 40, then 3 requests/s (one every 333 ms); over-limit requests get an immediate `429` with `Retry-After`. No external services besides Wikipedia and the optional sidecar.
 
 ## Running behind a proxy
 
@@ -104,10 +106,11 @@ By default the rate limiter keys on the connecting address, so behind Traefik or
 cargo test
 ```
 
-Tests run in memory with no network access: the extractor, grounding check, stats ring, renderer and routes are all covered.
+Tests run in memory with no network access: the extractor, storage, grounding check, stats ring, renderer and routes are all covered.
 
 ```text
 src/main.rs     wiring, handlers, Wikipedia harvesting
+src/db.rs       SQLite storage and the LLM backlog
 src/extract.rs  sentence splitting, scoring and ranking
 src/genera.rs   genus discovery from Wikipedia's category
 src/llm.rs      Ollama worker and grounding check

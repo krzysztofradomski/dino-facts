@@ -16,6 +16,8 @@ services:
       - CLIENT_IP_HEADER=CF-Connecting-IP
     depends_on:
       - ollama
+    volumes:
+      - facts:/data
     ports:
       - "127.0.0.1:8080:8080"
     labels:
@@ -55,7 +57,7 @@ services:
     environment:
       - OLLAMA_NUM_PARALLEL=1
       - OLLAMA_MAX_LOADED_MODELS=1
-      - OLLAMA_KEEP_ALIVE=30m
+      - OLLAMA_KEEP_ALIVE=5m
     volumes:
       - ollama:/root/.ollama
     deploy:
@@ -65,4 +67,5 @@ services:
           cpus: "2.0"
 
 volumes:
+  facts:
   ollama:

@@ -1,3 +1,4 @@
+mod db;
 mod extract;
 mod genera;
 mod limiter;
@@ -13,15 +14,16 @@ use axum::{
     routing::get,
     Router,
 };
+use db::Db;
 use extract::{extract_trivia_nuggets, TriviaFact};
-use llm::{llm_worker, LlmCfg, LlmJob};
+use llm::{article_for_llm, llm_worker, LlmCfg};
 use moka::future::Cache;
 use rand::seq::SliceRandom;
 use render::{render_fact, Params};
 use reservoir::{Reservoir, RESERVOIR_CAP};
 use stats::Stats24h;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::Semaphore;
 use tower_governor::{GovernorLayer, governor::GovernorConfigBuilder};
 
 const DINO_POOL: &[&str] = &[
@@ -41,7 +43,7 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub wiki_sem: Arc<Semaphore>,
     pub stats: Arc<Stats24h>,
-    pub llm_tx: Option<mpsc::Sender<LlmJob>>,
+    pub db: Arc<Db>,
 }
 
 #[tokio::main]
@@ -56,15 +58,8 @@ async fn main() {
         .build()
         .expect("Failed to initialize HTTP client");
 
-    // Optional LLM upgrade path: only active when OLLAMA_URL is set.
-    let llm_url = std::env::var("OLLAMA_URL").ok();
-    let (llm_tx, llm_rx) = match &llm_url {
-        Some(_) => {
-            let (tx, rx) = mpsc::channel(64);
-            (Some(tx), Some(rx))
-        }
-        None => (None, None),
-    };
+    let db_path = std::env::var("DB_PATH").unwrap_or_else(|_| ":memory:".into());
+    let db = Db::open(&db_path).unwrap_or_else(|e| panic!("Failed to open facts database {db_path}: {e}"));
 
     let state = AppState {
         reservoir: Arc::new(Reservoir::new(
@@ -77,19 +72,21 @@ async fn main() {
             RESERVOIR_CAP,
         )),
         dino_cache: Cache::builder()
-            .max_capacity(2_000)
-            .time_to_live(Duration::from_secs(86400 * 7))
+            .max_capacity(10_000)
             .build(),
         http,
         wiki_sem: Arc::new(Semaphore::new(2)),
         stats: Arc::new(Stats24h::new()),
-        llm_tx,
+        db: Arc::new(db),
     };
+    let restored = restore(&state).await.expect("Failed to read the facts database");
+    println!("🦕 {restored} dinosaurs restored from {db_path}");
 
-    if let (Some(rx), Some(url)) = (llm_rx, llm_url) {
+    // Optional LLM upgrade path: only active when OLLAMA_URL is set.
+    if let Ok(url) = std::env::var("OLLAMA_URL") {
         let model = std::env::var("OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5:3b-instruct".into());
         let threads = std::env::var("OLLAMA_NUM_THREAD").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
-        tokio::spawn(llm_worker(rx, state.clone(), LlmCfg { url, model, threads }));
+        tokio::spawn(llm_worker(state.clone(), LlmCfg { url, model, threads }));
     }
 
     // Background harvester: the built-in seeds first, then every genus Wikipedia lists, in random order.
@@ -150,6 +147,18 @@ async fn main() {
     )
     .await
     .unwrap();
+}
+
+// Fills the cache and the pool from the database, so a restart needs neither Wikipedia nor the LLM again.
+async fn restore(state: &AppState) -> rusqlite::Result<usize> {
+    let stored = state.db.load()?;
+    let count = stored.len();
+    for dino in stored {
+        let pool_len = state.reservoir.replace_dino(&dino.title, &dino.facts);
+        state.stats.set_facts(pool_len as u64);
+        state.dino_cache.insert(dino.key, Arc::new(dino.facts)).await;
+    }
+    Ok(count)
 }
 
 fn router(state: AppState) -> Router {
@@ -315,12 +324,8 @@ async fn get_or_harvest_dino(
             state.stats.set_facts(pool_len as u64);
 
             // Heuristic facts serve immediately; the LLM worker upgrades them in the background.
-            if let Some(tx) = &state.llm_tx {
-                let _ = tx.try_send(LlmJob {
-                    key: canonical.clone(),
-                    title: title.clone(),
-                    extract: extract.to_string(),
-                });
+            if let Err(e) = state.db.save_harvest(&canonical, &title, &facts, &article_for_llm(extract)) {
+                eprintln!("🦕 {title}: could not save facts ({e}); they last until the next restart");
             }
 
             Ok(Arc::new(facts))
@@ -350,8 +355,19 @@ mod tests {
             http: reqwest::Client::new(),
             wiki_sem: Arc::new(Semaphore::new(2)),
             stats: Arc::new(Stats24h::new()),
-            llm_tx: None,
+            db: Arc::new(Db::open(":memory:").unwrap()),
         }
+    }
+
+    #[tokio::test]
+    async fn stored_dinos_are_served_after_a_restart_without_hitting_wikipedia() {
+        let s = state(vec![]);
+        s.db.save_harvest("Ankylosaurus", "Ankylosaurus", &[fact("Ankylosaurus", "Armoured tail club.")], "").unwrap();
+        assert_eq!(restore(&s).await.unwrap(), 1);
+        for uri in ["/?q", "/ankylosaurus?q"] {
+            assert_eq!(get(&s, uri).await.1, "🦖 [Ankylosaurus] Armoured tail club.\n");
+        }
+        assert_eq!(s.stats.snapshot().1, 0);
     }
 
     fn fact(dino: &str, text: &str) -> TriviaFact {

@@ -3,7 +3,6 @@ use crate::{
     AppState,
 };
 use std::{collections::HashSet, sync::Arc, time::Duration};
-use tokio::sync::mpsc;
 
 // --- Optional LLM trivia extraction (Ollama sidecar) ---
 
@@ -27,48 +26,70 @@ cover a MIX of topics: what it ate, where and when it lived (period, environment
 discovery stories and the meaning of the name; at most 3 facts about size or anatomy; skip \
 classification, specimen codes, citations and scientific disputes. Reply with JSON only: {\"facts\": [\"...\"]}";
 
-// One job at a time keeps the CPU-only sidecar from thrashing; the channel bounds the backlog.
-pub async fn llm_worker(mut rx: mpsc::Receiver<LlmJob>, state: AppState, cfg: LlmCfg) {
+// One job at a time keeps the CPU-only sidecar from thrashing; the database holds the backlog.
+pub async fn llm_worker(state: AppState, cfg: LlmCfg) {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(900))
         .build()
         .expect("Failed to initialize LLM HTTP client");
 
-    // Wait for the sidecar to finish pulling the model so early jobs aren't burned on retries.
     loop {
-        let ready = match http.get(format!("{}/api/tags", cfg.url)).send().await {
-            Ok(r) => r.text().await.is_ok_and(|t| t.contains(&cfg.model)),
-            Err(_) => false,
+        let job = match state.db.next_llm_job() {
+            Ok(Some(job)) => job,
+            other => {
+                if let Err(e) = other {
+                    eprintln!("🧠 could not read the LLM backlog ({e})");
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                continue;
+            }
         };
-        if ready {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(15)).await;
-    }
 
-    while let Some(job) = rx.recv().await {
-        // ponytail: fixed retries cover Ollama still pulling its model at startup; backoff if it matters
+        // The sidecar may be stopped, or still pulling the model at startup.
+        while !model_ready(&http, &cfg).await {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
         let mut result = Err(String::new());
-        for attempt in 0..5 {
+        for attempt in 0..3 {
             result = llm_facts(&http, &cfg, &job).await;
             if result.is_ok() {
                 break;
             }
-            if attempt < 4 {
+            if attempt < 2 {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
         }
 
-        match result {
+        let upgraded = match result {
             Ok(facts) if facts.len() >= 2 => {
                 println!("🧠 {}: {} LLM facts replace the heuristic ones", job.title, facts.len());
                 state.dino_cache.insert(job.key.clone(), Arc::new(facts.clone())).await;
                 let pool_len = state.reservoir.replace_dino(&job.title, &facts);
                 state.stats.set_facts(pool_len as u64);
+                Some(facts)
             }
-            Ok(_) => eprintln!("🧠 {}: too few grounded LLM facts, keeping heuristic ones", job.title),
-            Err(e) => eprintln!("🧠 {}: LLM failed ({e}), keeping heuristic facts", job.title),
+            Ok(_) => {
+                eprintln!("🧠 {}: too few grounded LLM facts, keeping heuristic ones", job.title);
+                None
+            }
+            // A stopped sidecar must not use up the backlog: keep the job for when it is back.
+            Err(_) if !model_ready(&http, &cfg).await => continue,
+            Err(e) => {
+                eprintln!("🧠 {}: LLM failed ({e}), keeping heuristic facts", job.title);
+                None
+            }
+        };
+        if let Err(e) = state.db.finish_llm(&job.key, upgraded.as_deref()) {
+            eprintln!("🧠 {}: could not save the LLM result ({e})", job.title);
+            tokio::time::sleep(Duration::from_secs(60)).await;
         }
+    }
+}
+
+async fn model_ready(http: &reqwest::Client, cfg: &LlmCfg) -> bool {
+    match http.get(format!("{}/api/tags", cfg.url)).send().await {
+        Ok(r) => r.text().await.is_ok_and(|t| t.contains(&cfg.model)),
+        Err(_) => false,
     }
 }
 
@@ -132,7 +153,7 @@ async fn llm_facts(http: &reqwest::Client, cfg: &LlmCfg, job: &LlmJob) -> Result
 const MAX_SECTION_CHARS: usize = 2500;
 
 // Article text minus dry sections, trimmed to fit the model's 4k context.
-fn article_for_llm(extract: &str) -> String {
+pub fn article_for_llm(extract: &str) -> String {
     let (mut skip, mut sec_len) = (false, 0);
     let mut out = String::new();
     for line in extract.lines().map(str::trim) {

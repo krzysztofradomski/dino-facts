@@ -2,7 +2,7 @@ use crate::extract::TriviaFact;
 use rand::{seq::SliceRandom, Rng};
 use std::sync::RwLock;
 
-pub const RESERVOIR_CAP: usize = 5_000;
+pub const RESERVOIR_CAP: usize = 20_000; // room for all ~1,400 genera at 8 facts each
 
 /// The pool behind `GET /`: bounded, replaced per dinosaur, and rotating once full.
 pub struct Reservoir {
