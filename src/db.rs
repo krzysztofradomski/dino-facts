@@ -36,6 +36,10 @@ impl Db {
         Ok(())
     }
 
+    pub fn contains(&self, key: &str) -> Result<bool> {
+        self.0.lock().unwrap().query_row("SELECT EXISTS (SELECT 1 FROM dinos WHERE key = ?1)", [key], |r| r.get(0))
+    }
+
     /// Ends the LLM step for a dinosaur; `None` keeps the facts it already has.
     pub fn finish_llm(&self, key: &str, facts: Option<&[TriviaFact]>) -> Result<()> {
         self.0.lock().unwrap().execute(

@@ -90,7 +90,7 @@ async fn main() {
     }
 
     // Background harvester: the built-in seeds first, then every genus Wikipedia lists, in random order.
-    // Only real fetches are paced; already-cached names are skipped instantly.
+    // Only real fetches are paced; already-stored names are skipped instantly.
     let bg_state = state.clone();
     tokio::spawn(async move {
         let mut fetched = 0usize;
@@ -111,12 +111,14 @@ async fn main() {
 
             for name in order {
                 let Ok(key) = canonical_name(&name) else { continue };
-                let cached = bg_state.dino_cache.contains_key(&key);
-                let _ = get_or_harvest_dino(&name, &bg_state).await;
-                if !cached {
-                    fetched += 1;
-                    tokio::time::sleep(Duration::from_secs(if fetched <= 5 { 2 } else { 45 })).await;
+                if bg_state.db.contains(&key).unwrap_or(false) {
+                    continue;
                 }
+                // A visitor may have cached it already, but only this pass stores it.
+                bg_state.dino_cache.invalidate(&key).await;
+                let _ = get_or_harvest_dino(&name, &bg_state, true).await;
+                fetched += 1;
+                tokio::time::sleep(Duration::from_secs(if fetched <= 5 { 2 } else { 45 })).await;
             }
             // Pass complete: wait before re-reading the list so a fully cached pass can't spin.
             tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -221,7 +223,7 @@ async fn specific_dino_handler(
     State(state): State<AppState>,
 ) -> Response {
     state.stats.rec_req();
-    match get_or_harvest_dino(&dino, &state).await {
+    match get_or_harvest_dino(&dino, &state, false).await {
         Ok(facts) => {
             // A permalink whose fact was since replaced (e.g. by the LLM) falls back to a random one.
             let pinned = params.fact.as_deref().and_then(|id| facts.iter().find(|f| render::fact_id(f) == id));
@@ -251,9 +253,12 @@ fn canonical_name(raw: &str) -> Result<String, String> {
     Ok(chars.next().unwrap().to_uppercase().collect::<String>() + chars.as_str())
 }
 
+// `listed` marks names from our own genus list. Only those are stored: visitors can ask for any article that
+// mentions dinosaurs, and those must not grow the database or the LLM backlog.
 async fn get_or_harvest_dino(
     raw_name: &str,
     state: &AppState,
+    listed: bool,
 ) -> Result<Arc<Vec<TriviaFact>>, String> {
     let canonical = canonical_name(raw_name)?;
 
@@ -318,20 +323,24 @@ async fn get_or_harvest_dino(
                 return Err("Could not extract trivia sentences.".into());
             }
 
-            // Replace this dinosaur's facts in the global pool (random others are evicted when full).
             println!("🦕 {}: {} facts harvested", title, facts.len());
-            let pool_len = state.reservoir.replace_dino(&title, &facts);
-            state.stats.set_facts(pool_len as u64);
-
-            // Heuristic facts serve immediately; the LLM worker upgrades them in the background.
-            if let Err(e) = state.db.save_harvest(&canonical, &title, &facts, &article_for_llm(extract)) {
-                eprintln!("🦕 {title}: could not save facts ({e}); they last until the next restart");
-            }
-
+            publish(state, &canonical, &title, &facts, extract, listed);
             Ok(Arc::new(facts))
         })
         .await
         .map_err(|e| e.to_string())
+}
+
+// Replaces this dinosaur's facts in the global pool and, for a listed genus, stores them.
+// Heuristic facts serve immediately; the LLM worker upgrades stored ones in the background.
+fn publish(state: &AppState, key: &str, title: &str, facts: &[TriviaFact], extract: &str, listed: bool) {
+    let pool_len = state.reservoir.replace_dino(title, facts);
+    state.stats.set_facts(pool_len as u64);
+    if listed {
+        if let Err(e) = state.db.save_harvest(key, title, facts, &article_for_llm(extract)) {
+            eprintln!("🦕 {title}: could not save facts ({e}); they last until the next restart");
+        }
+    }
 }
 
 async fn stats_handler(State(state): State<AppState>) -> Html<String> {
@@ -357,6 +366,18 @@ mod tests {
             stats: Arc::new(Stats24h::new()),
             db: Arc::new(Db::open(":memory:").unwrap()),
         }
+    }
+
+    #[tokio::test]
+    async fn only_listed_genera_are_stored_and_queued_for_the_llm() {
+        let s = state(vec![]);
+        publish(&s, "Cretaceous", "Cretaceous", &[fact("Cretaceous", "Visitor lookup.")], "article", false);
+        assert!(!s.db.contains("Cretaceous").unwrap());
+        assert!(s.db.next_llm_job().unwrap().is_none());
+        publish(&s, "Minmi", "Minmi", &[fact("Minmi", "Listed genus.")], "article", true);
+        assert!(s.db.contains("Minmi").unwrap());
+        assert_eq!(s.db.next_llm_job().unwrap().unwrap().key, "Minmi");
+        assert_eq!(s.stats.snapshot().2, 2, "both are served from the pool");
     }
 
     #[tokio::test]
