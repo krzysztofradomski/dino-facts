@@ -4,7 +4,7 @@ use crate::{
 };
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
-// --- Optional LLM trivia extraction (Ollama sidecar) ---
+// --- Optional LLM trivia extraction (Gemini API) ---
 
 pub struct LlmJob {
     pub key: String,
@@ -12,11 +12,25 @@ pub struct LlmJob {
     pub extract: String,
 }
 
+pub const GEMINI_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+
 pub struct LlmCfg {
     pub url: String,
+    pub key: String,
     pub model: String,
-    pub threads: u32,
 }
+
+enum LlmError {
+    /// No answer from the model (quota, overload, bad key, network): the job must wait, not be used up.
+    Unavailable(String),
+    /// The model answered, but not usably.
+    BadReply(String),
+}
+
+// The free tier allows 10-15 requests a minute and resets its daily quota once a day,
+// so the pace stays below that and a refused job is tried again every 15 minutes.
+const PACE: Duration = Duration::from_secs(10);
+const UNAVAILABLE_PAUSE: Duration = Duration::from_secs(15 * 60);
 
 const LLM_PROMPT: &str = "You extract dinosaur trivia from an article. Pick 5 to 8 surprising, self-contained facts. \
 Rules: each fact is exactly ONE sentence of 60-200 characters; copy a sentence from the article almost word for word \
@@ -26,10 +40,10 @@ cover a MIX of topics: what it ate, where and when it lived (period, environment
 discovery stories and the meaning of the name; at most 3 facts about size or anatomy; skip \
 classification, specimen codes, citations and scientific disputes. Reply with JSON only: {\"facts\": [\"...\"]}";
 
-// One job at a time keeps the CPU-only sidecar from thrashing; the database holds the backlog.
+// One job at a time; the database holds the backlog.
 pub async fn llm_worker(state: AppState, cfg: LlmCfg) {
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(900))
+        .timeout(Duration::from_secs(120))
         .build()
         .expect("Failed to initialize LLM HTTP client");
 
@@ -45,19 +59,13 @@ pub async fn llm_worker(state: AppState, cfg: LlmCfg) {
             }
         };
 
-        // The sidecar may be stopped, or still pulling the model at startup.
-        while !model_ready(&http, &cfg).await {
-            tokio::time::sleep(Duration::from_secs(15)).await;
-        }
-        let mut result = Err(String::new());
-        for attempt in 0..3 {
-            result = llm_facts(&http, &cfg, &job).await;
-            if result.is_ok() {
+        let mut result = llm_facts(&http, &cfg, &job).await;
+        for _ in 0..2 {
+            if !matches!(result, Err(LlmError::BadReply(_))) {
                 break;
             }
-            if attempt < 2 {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            }
+            tokio::time::sleep(PACE).await;
+            result = llm_facts(&http, &cfg, &job).await;
         }
 
         let upgraded = match result {
@@ -72,9 +80,12 @@ pub async fn llm_worker(state: AppState, cfg: LlmCfg) {
                 eprintln!("🧠 {}: too few grounded LLM facts, keeping heuristic ones", job.title);
                 None
             }
-            // A stopped sidecar must not use up the backlog: keep the job for when it is back.
-            Err(_) if !model_ready(&http, &cfg).await => continue,
-            Err(e) => {
+            Err(LlmError::Unavailable(e)) => {
+                eprintln!("🧠 {}: Gemini unavailable ({e}), trying again in 15 minutes", job.title);
+                tokio::time::sleep(UNAVAILABLE_PAUSE).await;
+                continue;
+            }
+            Err(LlmError::BadReply(e)) => {
                 eprintln!("🧠 {}: LLM failed ({e}), keeping heuristic facts", job.title);
                 None
             }
@@ -83,53 +94,62 @@ pub async fn llm_worker(state: AppState, cfg: LlmCfg) {
             eprintln!("🧠 {}: could not save the LLM result ({e})", job.title);
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
+        tokio::time::sleep(PACE).await;
     }
 }
 
-async fn model_ready(http: &reqwest::Client, cfg: &LlmCfg) -> bool {
-    match http.get(format!("{}/api/tags", cfg.url)).send().await {
-        Ok(r) => r.text().await.is_ok_and(|t| t.contains(&cfg.model)),
-        Err(_) => false,
-    }
-}
-
-async fn llm_facts(http: &reqwest::Client, cfg: &LlmCfg, job: &LlmJob) -> Result<Vec<TriviaFact>, String> {
+async fn llm_facts(http: &reqwest::Client, cfg: &LlmCfg, job: &LlmJob) -> Result<Vec<TriviaFact>, LlmError> {
     let body = serde_json::json!({
-        "model": cfg.model,
-        "stream": false,
-        "format": {
-            "type": "object",
-            "properties": {"facts": {"type": "array", "items": {"type": "string"}}},
-            "required": ["facts"]
+        "systemInstruction": {"parts": [{"text": LLM_PROMPT}]},
+        "contents": [{"role": "user", "parts": [{
+            "text": format!("Dinosaur: {}\n\nArticle:\n{}", job.title, article_for_llm(&job.extract)),
+        }]}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "maxOutputTokens": 2048,
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "OBJECT",
+                "properties": {"facts": {"type": "ARRAY", "items": {"type": "STRING"}}},
+                "required": ["facts"]
+            },
         },
-        // num_thread must match the sidecar's CPU quota (extra threads get throttled to a crawl);
-        // num_predict stops a runaway generation from holding the single worker.
-        "options": {"temperature": 0.2, "num_ctx": 4096, "num_thread": cfg.threads, "num_predict": 500},
-        "messages": [
-            {"role": "system", "content": LLM_PROMPT},
-            {"role": "user", "content": format!("Dinosaur: {}\n\nArticle:\n{}", job.title, article_for_llm(&job.extract))},
-        ],
     });
-    let resp: serde_json::Value = http
-        .post(format!("{}/api/chat", cfg.url))
+    let resp = http
+        .post(format!("{}/models/{}:generateContent", cfg.url, cfg.model))
+        .header("x-goog-api-key", &cfg.key)
         .json(&body)
         .send()
         .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| LlmError::Unavailable(e.to_string()))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| LlmError::Unavailable(e.to_string()))?;
+    if !status.is_success() {
+        // Google's message names the exhausted quota or the problem with the key.
+        let error: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let message = error["error"]["message"].as_str().unwrap_or("no details");
+        return Err(LlmError::Unavailable(format!("{status}: {}", message.chars().take(300).collect::<String>())));
+    }
+    let facts = parse_reply(&text).map_err(LlmError::BadReply)?;
+    Ok(keep_grounded(&facts, job))
+}
 
-    let content = resp["message"]["content"].as_str().ok_or("no message content")?;
-    let parsed: serde_json::Value = serde_json::from_str(content).map_err(|e| e.to_string())?;
-    let raw = parsed["facts"].as_array().ok_or("no facts array")?;
+fn parse_reply(text: &str) -> Result<Vec<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        facts: Vec<String>,
+    }
+    let resp: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let parts = resp["candidates"][0]["content"]["parts"].as_array().ok_or("no reply text")?;
+    let json: String = parts.iter().filter_map(|p| p["text"].as_str()).collect();
+    serde_json::from_str::<Reply>(&json).map(|r| r.facts).map_err(|e| e.to_string())
+}
 
+fn keep_grounded(raw: &[String], job: &LlmJob) -> Vec<TriviaFact> {
     let name = job.title.split_whitespace().next().unwrap_or("").to_lowercase();
     let wiki_url = format!("https://en.wikipedia.org/wiki/{}", job.title.replace(' ', "_"));
     let mut out: Vec<TriviaFact> = Vec::new();
-    for f in raw.iter().filter_map(|v| v.as_str()).map(str::trim) {
+    for f in raw.iter().map(|f| f.trim()) {
         let ok = (50..=220).contains(&f.len())
             && f.starts_with(|c: char| c.is_uppercase())
             && f.ends_with('.')
@@ -146,13 +166,13 @@ async fn llm_facts(http: &reqwest::Client, cfg: &LlmCfg, job: &LlmJob) -> Result
         }
     }
     // Equal scores keep the model's order; the body cap still applies.
-    Ok(pick_diverse(out.into_iter().map(|f| (0, f)).collect()))
+    pick_diverse(out.into_iter().map(|f| (0, f)).collect())
 }
 
 // Per top-level section, so a long Description can't crowd out Paleoecology near the end.
 const MAX_SECTION_CHARS: usize = 2500;
 
-// Article text minus dry sections, trimmed to fit the model's 4k context.
+// Article text minus dry sections, trimmed to keep requests small.
 pub fn article_for_llm(extract: &str) -> String {
     let (mut skip, mut sec_len) = (false, 0);
     let mut out = String::new();
@@ -194,7 +214,7 @@ fn trigram_overlap(fact: &str, article: &str) -> f64 {
     f.windows(3).filter(|w| seen.contains(w)).count() as f64 / total as f64
 }
 
-// Guards against small-model invention: every number and ~all long words must appear in the article,
+// Guards against model invention: every number and ~all long words must appear in the article,
 // and the sentence itself must be a near-copy (stitched-together real words still fail).
 fn grounded(fact: &str, article: &str) -> bool {
     let art = article.to_lowercase();
@@ -226,6 +246,63 @@ mod tests {
         assert!(!grounded("Tyrannosaurus could run at 70 kilometres per hour across open plains.", art));
         // real words and numbers, rearranged into a claim the article never makes
         assert!(!grounded("Teeth 30 cm long and a bite force of up to 57,000 newtons had Tyrannosaurus.", art));
+    }
+
+    const ARTICLE: &str = "Nigersaurus had a wide muzzle filled with more than 500 teeth. Nigersaurus lived in what is now Niger.";
+
+    /// Answers every Gemini call with `status` and `reply`, and hands back the request it got.
+    async fn fake_gemini(
+        status: u16,
+        reply: serde_json::Value,
+    ) -> (LlmCfg, tokio::sync::mpsc::UnboundedReceiver<(String, String, serde_json::Value)>) {
+        use axum::{extract::Json, http::{HeaderMap, StatusCode, Uri}, routing::post, Router};
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/{*path}",
+            post(move |uri: Uri, headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                let key = headers["x-goog-api-key"].to_str().unwrap().to_string();
+                tx.send((uri.to_string(), key, body)).unwrap();
+                (StatusCode::from_u16(status).unwrap(), Json(reply))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (LlmCfg { url, key: "test-key".into(), model: "test-model".into() }, rx)
+    }
+
+    fn job() -> LlmJob {
+        LlmJob { key: "Nigersaurus".into(), title: "Nigersaurus".into(), extract: ARTICLE.into() }
+    }
+
+    #[tokio::test]
+    async fn asks_gemini_for_json_and_keeps_only_grounded_facts() {
+        let text = serde_json::json!({"facts": [
+            "Nigersaurus had a wide muzzle filled with more than 500 teeth.",
+            "Nigersaurus could run faster than any other dinosaur ever found.",
+        ]});
+        let reply = serde_json::json!({"candidates": [{"content": {"parts": [{"text": text.to_string()}]}}]});
+        let (cfg, mut rx) = fake_gemini(200, reply).await;
+        let Ok(facts) = llm_facts(&reqwest::Client::new(), &cfg, &job()).await else { panic!("expected facts") };
+        assert_eq!(facts.len(), 1);
+        assert!(facts[0].fact.contains("500 teeth"));
+
+        let (path, key, body) = rx.recv().await.unwrap();
+        assert_eq!((path.as_str(), key.as_str()), ("/models/test-model:generateContent", "test-key"));
+        assert_eq!(body["generationConfig"]["responseMimeType"], "application/json");
+        assert!(body["contents"][0]["parts"][0]["text"].as_str().unwrap().contains(ARTICLE));
+    }
+
+    #[tokio::test]
+    async fn api_refusals_keep_the_job_but_a_bad_reply_does_not() {
+        for status in [400, 403, 429, 503] {
+            let (cfg, _rx) = fake_gemini(status, serde_json::json!({})).await;
+            let r = llm_facts(&reqwest::Client::new(), &cfg, &job()).await;
+            assert!(matches!(r, Err(LlmError::Unavailable(_))), "{status} must keep the job");
+        }
+        let (cfg, _rx) = fake_gemini(200, serde_json::json!({"candidates": []})).await;
+        let r = llm_facts(&reqwest::Client::new(), &cfg, &job()).await;
+        assert!(matches!(r, Err(LlmError::BadReply(_))));
     }
 
     #[test]

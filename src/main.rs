@@ -16,7 +16,7 @@ use axum::{
 };
 use db::Db;
 use extract::{extract_trivia_nuggets, TriviaFact};
-use llm::{article_for_llm, llm_worker, LlmCfg};
+use llm::{article_for_llm, llm_worker, LlmCfg, GEMINI_URL};
 use moka::future::Cache;
 use rand::seq::SliceRandom;
 use render::{render_fact, Params};
@@ -82,11 +82,11 @@ async fn main() {
     let restored = restore(&state).await.expect("Failed to read the facts database");
     println!("🦕 {restored} dinosaurs restored from {db_path}");
 
-    // Optional LLM upgrade path: only active when OLLAMA_URL is set.
-    if let Ok(url) = std::env::var("OLLAMA_URL") {
-        let model = std::env::var("OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5:3b-instruct".into());
-        let threads = std::env::var("OLLAMA_NUM_THREAD").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
-        tokio::spawn(llm_worker(state.clone(), LlmCfg { url, model, threads }));
+    // Optional LLM upgrade path: only active when GEMINI_API_KEY is set (Compose passes an empty one through).
+    if let Some(key) = std::env::var("GEMINI_API_KEY").ok().filter(|k| !k.is_empty()) {
+        let model = std::env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-3.5-flash-lite".into());
+        println!("🧠 upgrading facts with {model}");
+        tokio::spawn(llm_worker(state.clone(), LlmCfg { url: GEMINI_URL.into(), key, model }));
     }
 
     // Background harvester: the built-in seeds first, then every genus Wikipedia lists, in random order.

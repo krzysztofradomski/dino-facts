@@ -34,7 +34,7 @@ If that fact has since been replaced, the link falls back to another fact about 
 ## Run
 
 Run these commands from the repository root (the directory containing `Cargo.toml`).
-With the Rust toolchain installed, start the server without Ollama:
+With the Rust toolchain installed, start the server:
 
 ```bash
 cargo run --release
@@ -52,26 +52,25 @@ curl -s http://localhost:8080/ankylosaurus
 Open [localhost:8080](http://localhost:8080/) for the HTML card or
 [localhost:8080/stats](http://localhost:8080/stats) for telemetry.
 For any example in Usage, replace `https://dinofacts.fyi` with `http://localhost:8080` to use your local server.
-Keep `OLLAMA_URL` unset for heuristic-only extraction. A seed fact is available immediately;
+Without `GEMINI_API_KEY` it uses heuristic extraction only. A seed fact is available immediately;
 the background harvester fills the pool from Wikipedia. A specific-dinosaur request may wait for its first fetch.
 
-For a local Docker server without Ollama:
+For a local Docker server:
 
 ```bash
 docker build -t dino-trivia .
 docker run --rm -p 127.0.0.1:8080:8080 dino-trivia
 ```
 
-To run with the Ollama sidecar:
+To let Gemini pick better facts, put a [Google AI Studio](https://aistudio.google.com/apikey) key in `.env`
+as `GEMINI_API_KEY=...` and use Compose:
 
 ```bash
 docker compose up --build -d
 ```
 
-The compose file starts [Ollama](https://ollama.com) and pulls a ~2 GB model on first start.
-It publishes the API on `127.0.0.1:8080` and includes production Traefik/Cloudflare settings.
+Compose publishes the API on `127.0.0.1:8080` and includes production Traefik/Cloudflare settings.
 For local Compose use, remove `CLIENT_IP_HEADER` so the rate limiter uses the connecting address.
-If adapting Compose to run without Ollama, also remove `depends_on`, the `ollama` service and the `OLLAMA_*` lines.
 
 ## Configuration
 
@@ -80,10 +79,9 @@ If adapting Compose to run without Ollama, also remove `depends_on`, the `ollama
 | `BIND_ADDR` | `0.0.0.0:8080` | Listen address |
 | `WIKI_USER_AGENT` | `dino-trivia/1.0 (https://dinofacts.fyi; hello@radomski.dev) reqwest/0.12` | Sent to Wikipedia; Wikimedia expects a real contact |
 | `DB_PATH` | `:memory:` (`/data/facts.db` in the Docker image) | SQLite file that keeps harvested facts across restarts; `:memory:` keeps nothing |
-| `OLLAMA_URL` | unset | Enables LLM fact extraction, e.g. `http://ollama:11434` |
-| `OLLAMA_MODEL` | `qwen2.5:3b-instruct` | Model the worker asks for |
+| `GEMINI_API_KEY` | unset | Google AI Studio key; enables LLM fact extraction |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Model the worker asks for |
 | `CLIENT_IP_HEADER` | unset | Header carrying the real client IP behind a proxy (e.g. `CF-Connecting-IP`); unset keys the rate limit on the connecting address |
-| `OLLAMA_NUM_THREAD` | `2` | Inference threads; keep equal to the sidecar's CPU limit (sized for a 2 vCPU / 8 GB host) |
 
 ## How it works
 
@@ -92,9 +90,9 @@ If adapting Compose to run without Ollama, also remove `depends_on`, the `ollama
 - **Storage** (`src/db.rs`). Every genus from the harvester's list is saved to SQLite and loaded back at startup, so a restart needs no Wikipedia calls or LLM work. Other names visitors ask for stay in memory only. Delete the database file to harvest everything again, for example after changing the ranking.
 - **Wikipedia etiquette.** Custom User-Agent, at most 2 concurrent requests and a 350 ms pause between calls.
 - **Ranking** (`src/extract.rs`). Sentences are scored on trivia vocabulary, measurements, superlatives and whether they name the dinosaur. Scholarly hedging, specimen codes, citations and context-dependent openers are rejected, and the best 8 per dinosaur are kept.
-- **LLM upgrade** (`src/llm.rs`, optional). After the heuristic facts are cached, one worker asks the model for 3-5 facts per article and swaps them in. A fact is kept only if every number and about 85% of its longer words appear in the source article, so invented trivia is dropped. If it returns too little, the heuristic facts stay. Each dinosaur goes through the model once; the backlog is stored in the database, so it survives restarts and waits while the sidecar is down.
+- **LLM upgrade** (`src/llm.rs`, optional). After the heuristic facts are cached, one worker asks the model for 3-5 facts per article and swaps them in. A fact is kept only if every number and about 85% of its longer words appear in the source article, so invented trivia is dropped. If it returns too little, the heuristic facts stay. Each dinosaur goes through the model once; the backlog is stored in the database, so it survives restarts, and a quota or overload error leaves the dinosaur waiting (retried every 15 minutes).
 - **Telemetry** (`src/stats.rs`). A fixed ring of 1,440 one-minute atomic slots covers 24 hours with no allocation and no disk writes.
-- **Limits.** Per-IP rate limit with a burst of 40, then 3 requests/s (one every 333 ms); over-limit requests get an immediate `429` with `Retry-After`. No external services besides Wikipedia and the optional sidecar.
+- **Limits.** Per-IP rate limit with a burst of 40, then 3 requests/s (one every 333 ms); over-limit requests get an immediate `429` with `Retry-After`. No external services besides Wikipedia and the optional Gemini API.
 
 ## Running behind a proxy
 
@@ -113,7 +111,7 @@ src/main.rs     wiring, handlers, Wikipedia harvesting
 src/db.rs       SQLite storage and the LLM backlog
 src/extract.rs  sentence splitting, scoring and ranking
 src/genera.rs   genus discovery from Wikipedia's category
-src/llm.rs      Ollama worker and grounding check
+src/llm.rs      Gemini worker and grounding check
 src/render.rs   ANSI, HTML, JSON and stats rendering
 src/reservoir.rs bounded, rotating pool behind GET /
 src/stats.rs    24h rolling telemetry
